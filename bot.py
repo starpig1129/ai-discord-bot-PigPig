@@ -478,7 +478,7 @@ class PigPig(commands.Bot):
         reply = await self._find_previous_reply(after)
         if reply is not None:
             try:
-                await reply.edit(content="...", embed=None, embeds=[], attachments=[], view=None)
+                await reply.edit(content="...", embeds=[], attachments=[], view=None)
             except discord.HTTPException:
                 reply = None
         if reply is None:

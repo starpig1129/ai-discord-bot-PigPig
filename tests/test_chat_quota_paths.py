@@ -344,8 +344,11 @@ async def test_the_earlier_reply_is_edited_in_place() -> None:
     class _Old:
         id = 321
 
-        async def edit(self, **kwargs: Any) -> None:
-            edits.append(kwargs["content"])
+        async def edit(self, *, content: Any = None, embed: Any = ..., embeds: Any = ..., **kwargs: Any) -> None:
+            # discord.py refuses both `embed` and `embeds`, even when `embed` is None.
+            if embed is not ... and embeds is not ...:
+                raise TypeError("Cannot mix embed and embeds keyword arguments.")
+            edits.append(content)
 
     async def fetch_message(message_id: int) -> Any:
         assert message_id == 321
@@ -358,4 +361,5 @@ async def test_the_earlier_reply_is_edited_in_place() -> None:
     await PigPig.on_message_edit(fake, _edited(channel), after)
 
     assert edits == ["..."] and after.replies == [] and len(fake.handled) == 1
+    assert fake.edit_replies.reply_id(channel.id, 5) == 321
     assert channel.history_reads == 0
