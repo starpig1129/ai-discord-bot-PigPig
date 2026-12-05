@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime, timezone
 from types import SimpleNamespace
 from typing import Any, List
 
@@ -10,6 +11,7 @@ import pytest
 
 import cogs.story_manager as story_module
 from addons.rate_limiter import LimitRule, RateLimiter
+from addons.edit_replies import EditReplyTracker
 from bot import PigPig
 from cogs.story_manager import StoryManagerCog
 from cogs.summarizer import SummarizerCog
@@ -22,6 +24,12 @@ class _Channel:
         self.id = 70
         self.name = "story"
         self.history_reads = 0
+
+    async def fetch_message(self, message_id: int) -> Any:
+        async def edit(**kwargs: Any) -> None:
+            return None
+
+        return SimpleNamespace(id=message_id, edit=edit)
 
     def history(self, limit: int) -> Any:
         self.history_reads += 1
@@ -36,6 +44,7 @@ class _Channel:
 class _Message:
     def __init__(self, channel: _Channel, author_id: int = 1, mention: bool = True) -> None:
         self.id = 5
+        self.created_at = datetime.now(timezone.utc)
         self.guild = SimpleNamespace(id=7)
         self.channel = channel
         self.author = SimpleNamespace(id=author_id, bot=False, name="al", display_name="Al")
@@ -48,10 +57,16 @@ class _Message:
 
     async def reply(self, content: str, **kwargs: Any) -> Any:
         self.replies.append(content)
-        return SimpleNamespace(content=content)
+        return SimpleNamespace(id=99, content=content)
 
     async def add_reaction(self, emoji: str) -> None:
         self.reactions.append(emoji)
+
+
+def _edited(channel: _Channel) -> _Message:
+    before = _Message(channel)
+    before.content = "old"
+    return before
 
 
 class _Story:
@@ -87,7 +102,10 @@ def _bot(mode: str, chat_limit: int = 1) -> Any:
         orchestrator=SimpleNamespace(handle_message=handle_message),
         story=story,
         handled=handled,
+        edit_replies=EditReplyTracker(),
     )
+    fake._answer_edit = lambda after, log: PigPig._answer_edit(fake, after, log)
+    fake._find_previous_reply = lambda message: PigPig._find_previous_reply(fake, message)
     fake._charge_chat = lambda message: PigPig._charge_chat(fake, message)
     fake._tell_rate_limited = lambda message, bucket, wait: PigPig._tell_rate_limited(fake, message, bucket, wait)
     return fake
@@ -99,7 +117,7 @@ async def test_story_turns_from_an_edit_count_against_the_quota() -> None:
     channel = _Channel()
 
     for _ in range(3):
-        await PigPig.on_message_edit(fake, _Message(channel), _Message(channel))
+        await PigPig.on_message_edit(fake, _edited(channel), _Message(channel))
 
     assert len(fake.story.turns) == 1
 
@@ -110,7 +128,7 @@ async def test_an_edit_over_the_quota_reads_no_history() -> None:
     channel = _Channel()
 
     for _ in range(4):
-        await PigPig.on_message_edit(fake, _Message(channel), _Message(channel))
+        await PigPig.on_message_edit(fake, _edited(channel), _Message(channel))
 
     assert len(fake.handled) == 1
     assert channel.history_reads == 1
@@ -280,3 +298,68 @@ async def test_a_summary_that_produces_nothing_gives_the_quota_back(failure: Any
 
     assert len(followups) == 1
     assert limiter.hit("chat", 1) == 0, "nothing was summarised, so the member still has their use"
+
+
+@pytest.mark.asyncio
+async def test_an_edit_that_changes_nothing_is_ignored() -> None:
+    fake = _bot("unrestricted", chat_limit=10)
+    channel = _Channel()
+
+    await PigPig.on_message_edit(fake, _Message(channel), _Message(channel))
+
+    assert fake.handled == []
+
+
+@pytest.mark.asyncio
+async def test_an_old_message_is_not_answered_again() -> None:
+    from datetime import timedelta
+
+    fake = _bot("unrestricted", chat_limit=10)
+    channel = _Channel()
+    after = _Message(channel)
+    after.created_at = datetime.now(timezone.utc) - timedelta(hours=1)
+
+    await PigPig.on_message_edit(fake, _edited(channel), after)
+
+    assert fake.handled == []
+
+
+@pytest.mark.asyncio
+async def test_a_message_is_answered_again_at_most_three_times() -> None:
+    fake = _bot("unrestricted", chat_limit=10)
+    channel = _Channel()
+
+    for _ in range(5):
+        await PigPig.on_message_edit(fake, _edited(channel), _Message(channel))
+
+    assert len(fake.handled) == 3
+
+
+@pytest.mark.asyncio
+async def test_the_earlier_reply_is_edited_in_place() -> None:
+    fake = _bot("unrestricted", chat_limit=10)
+    channel = _Channel()
+    edits: List[str] = []
+
+    class _Old:
+        id = 321
+
+        async def edit(self, *, content: Any = None, embed: Any = ..., embeds: Any = ..., **kwargs: Any) -> None:
+            # discord.py refuses both `embed` and `embeds`, even when `embed` is None.
+            if embed is not ... and embeds is not ...:
+                raise TypeError("Cannot mix embed and embeds keyword arguments.")
+            edits.append(content)
+
+    async def fetch_message(message_id: int) -> Any:
+        assert message_id == 321
+        return _Old()
+
+    channel.fetch_message = fetch_message
+    fake.edit_replies.record(channel.id, 5, 321)
+    after = _Message(channel)
+
+    await PigPig.on_message_edit(fake, _edited(channel), after)
+
+    assert edits == ["..."] and after.replies == [] and len(fake.handled) == 1
+    assert fake.edit_replies.reply_id(channel.id, 5) == 321
+    assert channel.history_reads == 0

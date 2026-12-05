@@ -48,6 +48,7 @@ import update
 from addons.command_errors import describe_command_error
 from addons.watchdog import start_loop_watchdog
 from addons.rate_limiter import RateLimiter, format_wait
+from addons.edit_replies import EditReplyTracker, edit_is_fresh
 from function import func, ROOT_DIR
 import json
 import asyncio
@@ -113,6 +114,7 @@ class PigPig(commands.Bot):
         self.ui_manager = UIManager(self)
 
         # Per-user limits on AI chat and image generation, set by the bot owner in base.yaml.
+        self.edit_replies = EditReplyTracker()
         self.rate_limiter = RateLimiter.from_config(
             getattr(base_config, "rate_limits", None),
             owner_id=getattr(tokens, "bot_owner_id", 0),
@@ -352,6 +354,7 @@ class PigPig(commands.Bot):
 
                     timer.mark("routing")
                     message_edit = await message.reply("...")
+                    self.edit_replies.record(message.channel.id, message.id, message_edit.id)
                     timer.mark("placeholder_reply")
                     await self.orchestrator.handle_message(
                         self, message_edit, message, bound_log,
@@ -393,31 +396,20 @@ class PigPig(commands.Bot):
             pass
 
     async def on_message_edit(self, before: discord.Message, after: discord.Message):
-        """Handle edited Discord messages.
-        
-        When a message mentioning the bot is edited:
-        1. Logs the edit details
-        2. Deletes the bot's previous reply to the original message
-        3. Generates a new response to the edited message
-        4. Handles story mode channels specially
-        
-        Args:
-            before (discord.Message): The message before editing.
-            after (discord.Message): The message after editing.
-            
-        Returns:
-            None
-            
-        Note:
-            - Ignores edits in DMs
-            - Ignores edits from bots
-            - Only responds to messages that mention the bot
-            - Searches last 50 messages to find bot's previous reply
+        """Re-answers an edited message that asks the bot something.
+
+        Only a changed text counts, within ten minutes of sending and at most three times per
+        message. The bot's earlier reply is edited in place (no new notification, no extra
+        message); if it can't be found or edited, a new reply is sent. Auto-response channels
+        don't re-answer, only a mention of the bot or a reply to one of its messages does.
+        Each re-answer is charged to the author's chat quota.
         """
         try:
             if not before.guild or before.author.bot or not after.guild or after.author.bot:
                 return
-            
+            if before.content == after.content:
+                return  # embed expansion, pinning etc.
+
             logger = self.get_logger_for_guild(str(before.guild.id))
             bound_log = logger.bind(server_id=str(before.guild.id), user_id=str(before.author.id))
             bound_log.info(
@@ -425,37 +417,88 @@ class PigPig(commands.Bot):
                 channel_or_file=str(before.channel.name),
                 action="edit_message",
             )
-            
-            guild_id = str(after.guild.id)
-            channel_manager = self.get_cog('ChannelManager')
-            music_cog = self.get_cog('YTMusic')
-            if music_cog is not None and music_cog.requests.is_request_channel(after.channel):
-                return
-            
-            # Implement logic for generating responses
-            if self.user.id in after.raw_mentions and not after.mention_everyone and channel_manager:
-                    is_allowed, auto_response_enabled, channel_mode = channel_manager.is_allowed_channel(after.channel, guild_id)
-                    # Check if it's a story mode channel
-                    if channel_mode == 'story':
-                        story_manager_cog = self.get_cog('StoryManagerCog')
-                        if story_manager_cog and await self._charge_chat(after):
-                            await story_manager_cog.handle_story_message(after)
-                        return  # In story mode, don't continue with general message processing
-                    if not is_allowed:
-                        return
-                    # Charged before anything else, so editing a message over and over costs nothing
-                    # beyond the author's quota (not even the history read below).
-                    if not await self._charge_chat(after):
-                        return
-                    # Delete the bot's previous reply to this message
-                    async for msg in after.channel.history(limit=50):
-                        if msg.reference and msg.reference.message_id == before.id and msg.author.id == self.user.id:
-                            await msg.delete()
-                    message_edit = await after.reply("...")
-                    await self.orchestrator.handle_message(self,message_edit, after, logger)
+            await self._answer_edit(after, logger)
         except Exception as e:
             await func.report_error(e, f"on_message_edit: {e}")
-        
+
+    async def on_raw_message_edit(self, payload: discord.RawMessageUpdateEvent):
+        """Handles edits of messages that are no longer in the cache (e.g. before a restart)."""
+        try:
+            if payload.cached_message is not None or "content" not in payload.data:
+                return  # cached edits arrive through on_message_edit
+            if not payload.guild_id:
+                return
+            channel = self.get_channel(payload.channel_id)
+            if channel is None:
+                return
+            after = await channel.fetch_message(payload.message_id)
+            if after.author.bot or not after.guild:
+                return
+            logger = self.get_logger_for_guild(str(after.guild.id))
+            await self._answer_edit(after, logger)
+        except discord.HTTPException:
+            pass
+        except Exception as e:
+            await func.report_error(e, f"on_raw_message_edit: {e}")
+
+    async def _answer_edit(self, after: discord.Message, logger) -> None:
+        """Re-answers `after` if it asks the bot something; see on_message_edit."""
+        guild_id = str(after.guild.id)
+        channel_manager = self.get_cog('ChannelManager')
+        music_cog = self.get_cog('YTMusic')
+        if music_cog is not None and music_cog.requests.is_request_channel(after.channel):
+            return
+        if not channel_manager or after.mention_everyone:
+            return
+        created_at = getattr(after, "created_at", None)
+        if created_at is not None and not edit_is_fresh(created_at, datetime.now(timezone.utc)):
+            return
+
+        ref = after.reference
+        ref_msg = getattr(ref, "resolved", None) or getattr(ref, "cached_message", None) if ref else None
+        is_reply_to_bot = isinstance(ref_msg, discord.Message) and ref_msg.author.id == self.user.id
+        if not (self.user.id in after.raw_mentions or is_reply_to_bot):
+            return
+
+        is_allowed, _auto, channel_mode = channel_manager.is_allowed_channel(after.channel, guild_id)
+        if channel_mode == 'story':
+            story_manager_cog = self.get_cog('StoryManagerCog')
+            if story_manager_cog and await self._charge_chat(after):
+                await story_manager_cog.handle_story_message(after)
+            return
+        if not is_allowed:
+            return
+        if not self.edit_replies.allow_reanswer(after.channel.id, after.id):
+            return
+        # Charged before anything else, so editing a message over and over costs nothing
+        # beyond the author's quota (not even the history read below).
+        if not await self._charge_chat(after):
+            return
+
+        reply = await self._find_previous_reply(after)
+        if reply is not None:
+            try:
+                await reply.edit(content="...", embeds=[], attachments=[], view=None)
+            except discord.HTTPException:
+                reply = None
+        if reply is None:
+            reply = await after.reply("...")
+        self.edit_replies.record(after.channel.id, after.id, reply.id)
+        await self.orchestrator.handle_message(self, reply, after, logger)
+
+    async def _find_previous_reply(self, message: discord.Message):
+        """The bot's earlier reply to `message`, from the tracker or else the last 50 messages."""
+        reply_id = self.edit_replies.reply_id(message.channel.id, message.id)
+        if reply_id:
+            try:
+                return await message.channel.fetch_message(reply_id)
+            except discord.HTTPException:
+                pass
+        async for msg in message.channel.history(limit=50):
+            if msg.reference and msg.reference.message_id == message.id and msg.author.id == self.user.id:
+                return msg
+        return None
+
     async def setup_hook(self) -> None:
         """Set up bot before connecting to Discord.
         
