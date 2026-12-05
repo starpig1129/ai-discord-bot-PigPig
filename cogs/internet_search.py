@@ -59,7 +59,10 @@ GEMINI_TIMEOUT_SECONDS = 60
 DUCKDUCKGO_TIMEOUT_SECONDS = 15
 
 def install_driver():
-    """Install Chrome driver using ChromeDriverManager."""
+    """Return a chromedriver path (system one in Docker, else ChromeDriverManager)."""
+    system_driver = os.getenv("CHROMEDRIVER_PATH")
+    if system_driver:
+        return system_driver
     return ChromeDriverManager().install()
 
 class InternetSearchCog(commands.Cog):
@@ -434,6 +437,8 @@ class InternetSearchCog(commands.Cog):
     def get_chrome_options():
         """Configure Chrome options for headless scraping."""
         chrome_options = Options()
+        if os.getenv("CHROME_BIN"):
+            chrome_options.binary_location = os.environ["CHROME_BIN"]
         chrome_options.add_argument('--headless')
         chrome_options.add_argument('--no-sandbox')
         chrome_options.add_argument('--disable-dev-shm-usage')

@@ -194,6 +194,12 @@ class SimpleRestartManager:
                 self.logger.info(f"等待 {restart_delay} 秒後重啟...")
                 time.sleep(restart_delay)
             
+            if os.getenv("PIGPIG_DOCKER") == "1":
+                # In a container the restart policy brings the bot back, and the
+                # new process picks up the updated code in the container filesystem.
+                self.logger.info("Docker 模式：結束進程，由 restart policy 重新啟動")
+                os._exit(0)
+
             if os.name == 'nt':  # Windows
                 success = self._windows_simple_restart(python_exe, current_dir)
             else:  # Unix/Linux

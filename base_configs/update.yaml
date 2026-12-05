@@ -15,6 +15,7 @@ security:
     - ".gitignore"
     - ".gitattributes"
     - "data/"
+    - "logs/"
 
 notification:
   discord_dm: true
