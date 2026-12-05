@@ -42,65 +42,62 @@ class VectorizationService:
     async def process_event_summaries(self, event_summaries: List[EventSummary]) -> None:
         """
         Process a list of EventSummary objects and store them in the vector database.
-        
+
         Args:
             event_summaries: List of EventSummary objects to process and store
-            
+
         Returns:
             None
+
+        Raises:
+            ValueError: If a required dependency is missing.
+            RuntimeError: If the vector store is not initialized.
+            Exception: Any vector store write failure is propagated, so the caller
+                keeps the channel memory position and retries these messages later.
         """
+        if not self.storage:
+            raise ValueError("storage dependency is required for VectorizationService")
+
+        if not self.vector_manager:
+            raise ValueError("vector_manager dependency is required for VectorizationService")
+
+        if not event_summaries:
+            logger.debug("No event summaries provided for processing")
+            return
+
+        # Convert EventSummary objects to MemoryFragment objects
+        logger.info(f"Converting {len(event_summaries)} event summaries to memory fragments")
+        fragments = await self._convert_event_summaries_to_fragments(event_summaries)
+
+        if not fragments:
+            logger.debug("No memory fragments created from event summaries")
+            return
+
+        # Ensure vector manager store is ready
+        store = getattr(self.vector_manager, "store", None)
+        if store is None:
+            raise RuntimeError("vector_manager.store is not initialized")
+
+        # Upload fragments to vector store
+        logger.info(f"Storing {len(fragments)} memory fragments in vector database")
+        await store.add_memories(fragments)
+        logger.info("Successfully stored memory fragments in vector database")
+
+        # Invalidate episodic cache for modified channels
+        unique_channel_ids = {frag.metadata.get("channel_id") for frag in fragments if frag.metadata.get("channel_id")}
         try:
-            if not self.storage:
-                raise ValueError("storage dependency is required for VectorizationService")
-
-            if not self.vector_manager:
-                raise ValueError("vector_manager dependency is required for VectorizationService")
-
-            if not event_summaries:
-                logger.debug("No event summaries provided for processing")
-                return
-
-            # Convert EventSummary objects to MemoryFragment objects
-            logger.info(f"Converting {len(event_summaries)} event summaries to memory fragments")
-            fragments = await self._convert_event_summaries_to_fragments(event_summaries)
-
-            if not fragments:
-                logger.debug("No memory fragments created from event summaries")
-                return
-
-            # Ensure vector manager store is ready
-            store = getattr(self.vector_manager, "store", None)
-            if store is None:
-                raise RuntimeError("vector_manager.store is not initialized")
-
-            # Upload fragments to vector store
-            try:
-                logger.info(f"Storing {len(fragments)} memory fragments in vector database")
-                await store.add_memories(fragments)
-                logger.info("Successfully stored memory fragments in vector database")
-
-                # Invalidate episodic cache for modified channels
-                unique_channel_ids = {frag.metadata.get("channel_id") for frag in fragments if frag.metadata.get("channel_id")}
-                try:
-                    episodic_provider = getattr(
-                        getattr(getattr(self.bot, "orchestrator", None), "context_manager", None),
-                        "episodic_provider",
-                        None
-                    )
-                    if episodic_provider and hasattr(episodic_provider, "invalidate"):
-                        for cid in unique_channel_ids:
-                            await episodic_provider.invalidate(cid)
-                        logger.info(f"Invalidated episodic cache for {len(unique_channel_ids)} channels")
-                except Exception as cache_err:
-                    logger.warning(f"Failed to invalidate episodic cache: {cache_err}")
-
-            except Exception as e:
-                await func.report_error(e, "vector_store_add_memories_failed")
-                return
-
-        except Exception as e:
-            logger.exception("Unexpected error in VectorizationService.process_event_summaries: %s", e)
-            await func.report_error(e, "vectorization_service_general_error")
+            episodic_provider = getattr(
+                getattr(getattr(self.bot, "orchestrator", None), "context_manager", None),
+                "episodic_provider",
+                None
+            )
+            if episodic_provider and hasattr(episodic_provider, "invalidate"):
+                for cid in unique_channel_ids:
+                    await episodic_provider.invalidate(cid)
+                logger.info(f"Invalidated episodic cache for {len(unique_channel_ids)} channels")
+        except Exception:
+            # The fragments are already stored; a stale cache must not make the pass retry.
+            logger.error("Failed to invalidate episodic cache", exc_info=True)
 
     async def _convert_event_summaries_to_fragments(self, event_summaries: List[EventSummary]) -> List[MemoryFragment]:
         """
