@@ -1,3 +1,4 @@
+import os
 from time import sleep
 from selenium import webdriver
 from selenium.webdriver.chrome.service import Service
@@ -38,9 +39,11 @@ class GoogleMapCrawler:
         chrome_options.add_experimental_option("excludeSwitches", ["enable-automation"])
         chrome_options.add_experimental_option('useAutomationExtension', False)
         chrome_options.page_load_strategy = 'eager'
+        if os.getenv("CHROME_BIN"):
+            chrome_options.binary_location = os.environ["CHROME_BIN"]
 
         try:
-            self.webdriver = webdriver.Chrome(service=Service(ChromeDriverManager().install()), options=chrome_options)
+            self.webdriver = webdriver.Chrome(service=Service(os.getenv('CHROMEDRIVER_PATH') or ChromeDriverManager().install()), options=chrome_options)
         except Exception as e:
             logger.error(f"WebDriver 初始化失敗：{e}")
             try:

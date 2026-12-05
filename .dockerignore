@@ -1,0 +1,13 @@
+.git
+.env
+.env*
+configs
+data
+logs
+temp
+tests
+docs
+readmeimg
+dashboard-frontend/node_modules
+__pycache__
+*.pyc

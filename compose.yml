@@ -1,0 +1,29 @@
+# PigPig Discord bot — Docker Compose
+# Usage: cp ".env Example" .env (fill it in), then `docker compose up -d --build`
+services:
+  bot:
+    build: .
+    image: pigpig:${PIGPIG_TAG:-latest}
+    container_name: pigpig-bot
+    env_file: .env
+    environment:
+      CONFIG_ROOT: /app/configs
+      PIGPIG_DOCKER: "1"
+    init: true
+    restart: unless-stopped        # also restarts after host reboot / self-update exit
+    stop_grace_period: 30s
+    shm_size: 1gb                  # Chrome needs it
+    ports:
+      - "8000:8000"                # dashboard (port in configs/base.yaml)
+    volumes:
+      - ./data:/app/data
+      - ./configs:/app/configs
+      - ./logs:/app/logs
+    networks:
+      - default
+      - llm                        # existing Qdrant / Ollama / vLLM containers
+
+networks:
+  llm:
+    external: true
+    name: ${LLM_NETWORK:-pigpig-net}
